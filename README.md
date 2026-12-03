@@ -33,6 +33,7 @@ This repo holds everything referenced below:
 | Path | What |
 |---|---|
 | `patches/` | The complete source delta from upstream 154.0.8036.0, port included: one `.diff` and one `.new-files.tar.gz` per repo (src plus 15 DEPS sub-repos such as v8, angle, perfetto and swiftshader). `REPOS.txt` lists each repo with its base commit. |
+| `patches/x64/` | What an x86_64 build needs on top of `patches/`: five small diffs (see [x86_64](#x86_64)). |
 | `tools/` | `haikuize.py`, `gn_haikuize.py`, `cond.py` (porting helpers), `aarch64-unknown-haiku.json` (Rust target) |
 | `vm/` | The `HaikuChrome` launcher, `appflags.cpp` (lets the launcher take opened files as arguments), `ui_is_dark.cpp`, `hshot.cpp` (screenshots), `typepost.cpp` (type into a window over ssh), `hstack.cpp` (live stack dumps), `webgl-probe.html` (WebGL 1/2 check) |
 
@@ -357,6 +358,20 @@ the readback view surface (`gpu/README.md`, Phase 4);
 back to compositing in software. Replace the ANGLE
 flags with `--disable-gpu` to turn WebGL off.
 
+The launcher also takes care of a few things that otherwise look like
+"nothing happens":
+
+- It creates `~/config/settings/HaikuChrome` before redirecting the log there
+  (on a fresh install the redirect failed and nothing started).
+- With an empty `LIBRARY_PATH` (as over ssh) it fills in the system
+  directories first, or `libroot.so` isn't found.
+- It removes a stale profile lock (`Singleton*`) when no Chromium is running.
+  After a crash or power cut, and a hostname change since, Chromium aborts on
+  the old lock instead of reclaiming it.
+- Without `/dev/misc/virtio_gpu` it switches to SwiftShader and software
+  compositing, and it preloads `lib/libmimalloc.so.2` when that file exists
+  (see [x86_64](#x86_64)).
+
 `--force-dark-mode` is added when `ui_is_dark` reports that Haiku's panel
 color is dark. Build it on the VM with `g++ ui_is_dark.cpp -o ui_is_dark -lbe`.
 `--use-fake-device-for-media-stream` gives media a capture device: Haiku has
@@ -418,6 +433,113 @@ user data, user non-packaged and user settings directories
 (`/boot/system/data/deskbar/menu_entries`). To drop a package's entry without
 rebooting, repackage it without the symlink and `pkgman install` the new
 revision. packagefs only reads `BlockedEntries` settings at boot.
+
+## x86_64
+
+**Status: runs on Haiku x86_64, in a VM and on real hardware (a Celeron J4125
+mini PC), 2026-12-03: built against a hrev60546 sysroot, it starts and
+browses on that nightly with no binary patch.** Same source, same steps; this section lists only what
+differs from arm64. The build host here is an x86_64 Linux container
+(ubuntu:24.04) on an Intel Mac, so nothing runs under Rosetta.
+
+### Sysroot: copy it from the Haiku you will run
+
+No cross gcc is needed. clang and lld do all the work, so the sysroot is just
+the development files of an installed Haiku:
+
+```sh
+# on the Haiku machine (haiku_devel and gcc installed)
+V=$(ls /boot/system/develop/tools/lib/gcc/x86_64-unknown-haiku)
+cd / && tar czf /tmp/sysroot.tgz boot/system/develop/headers \
+  boot/system/develop/lib boot/system/lib \
+  boot/system/develop/tools/lib/gcc/x86_64-unknown-haiku/$V
+
+# in the container
+S=/build/haiku-x64/sysroot; mkdir -p $S && tar -C $S -xzf sysroot.tgz
+# The chrome link needs gcc's crt objects where clang's Haiku driver looks.
+cp $S/boot/system/develop/tools/lib/gcc/x86_64-unknown-haiku/*/crt{begin,beginS,end,endS}.o \
+  $S/boot/system/develop/lib/
+```
+
+**Build against the Haiku version you run.** A binary built with R1/beta6
+headers crashes at startup on nightlies from hrev60286 on: `Received signal 4`
+right after the window opens. beta6's `RLIM_INFINITY` is `0xffffffff`, the
+nightlies return `0xffffffffffffffff` for "no limit", so
+`base::SysInfo::AmountOfVirtualMemory()` takes it for a real limit and
+`ByteSize`'s "not negative" CHECK traps. `setrlimit(RLIMIT_DATA)` isn't
+supported on Haiku, so the launcher can't work around it with `ulimit`.
+Other system headers changed between the two as well (`sys/cdefs.h`,
+`stdio.h`, `OS.h`), and ninja doesn't track sysroot headers: after swapping
+the sysroot, build in a fresh out directory.
+
+### Patches, shim, Rust
+
+Apply `patches/` as in step 4 (skip `haiku_shim.diff` and
+`haiku-hda-48khz.diff`, as always: they aren't Chromium patches), then
+`patches/x64/` the same way:
+
+```sh
+for d in $P/x64/*.diff; do
+  name=$(basename $d .diff)
+  repo=$([ $name = src ] && echo . || echo ${name//__//})
+  git -C "$repo" apply --whitespace=nowarn "$d"
+done
+```
+
+| Patch | Why |
+|---|---|
+| `src.diff` | `build/config/compiler_cpu_abi.gn` added `--target=x86_64-unknown-linux-gnu` for every x64 clang build; Haiku gets its own `x86_64-unknown-haiku` branch. The crash handler printed arm64 registers (`elr`, `lr`); on x86_64 it prints `rip` and `rsp`. |
+| `v8.diff` | The profiler's sampler reads `rip`, `rsp`, `rbp` from the signal context. |
+| `third_party__pthreadpool__src.diff` | Haiku's `<signal.h>` already has a `struct fpu_state`; pthreadpool's is renamed. |
+| `third_party__libjpeg_turbo.diff` | The NASM objects were built without `ELF`, so their symbols got a leading underscore and the link failed on 39 `jsimd_*` / `jconst_*` symbols. |
+| `third_party__angle.diff` | Optional, for a Haiku VM on an Intel Mac: MoltenVK has no `VK_EXT_provoking_vertex`, which capped ANGLE at ES 2.0, and Chromium 154 needs ES 3.0 for WebGL and GPU compositing. Cost: `flat` varyings take the first vertex's value. |
+
+The shim (step 6) builds natively on the Haiku machine with plain `g++`
+(same commands without the cross prefix, plus `-lmedia`); copy the result to
+the sysroot's `develop/lib`. Rust needs no target JSON and no
+`RUST_TARGET_PATH`: `x86_64-unknown-haiku` is built into rustc.
+
+### args.gn
+
+As in step 7, with:
+
+```gn
+target_cpu = "x64"
+haiku_sysroot = "/build/haiku-x64/sysroot"
+target_sysroot = "/build/haiku-x64/sysroot"
+haiku_toolprefix = "x86_64-unknown-haiku-"
+supports_subzero = false     # SwiftShader's x86 JIT has no Haiku config; use its LLVM backend
+dcheck_always_on = false     # see below
+```
+
+About 61k steps. On a 12-core Xeon with 28 GB for the build VM that is 14 to
+16 hours at `-j 16`. At ninja's default of 24 jobs, a few Blink files die with
+a bare `Killed` (out of memory); a rerun picks them up.
+
+`dcheck_always_on` defaults to true in a non-official build, and it costs
+real time on slow hardware: sequence checkers capture stack traces, Skia
+validates its clips, V8 verifies its heap. On the J4125, a test page of 80
+animated boxes runs at 32 fps with the checks and 56 without (same window,
+software compositing, the two builds run in turn), and the stripped binary
+shrinks from 418 to 318 MB.
+
+### Running without a GPU
+
+On real hardware Haiku has no 3D driver, and Chromium draws everything on the
+CPU. The launcher handles that by itself (see step 9):
+
+- **Software compositing** when there is no `/dev/misc/virtio_gpu`:
+  compositing through SwiftShader is about 4 times slower than Chromium's
+  software compositor (3.7 vs 15 fps on a test page of 80 animated boxes, on
+  the J4125).
+- **mimalloc instead of Haiku's malloc**, when `lib/libmimalloc.so.2` exists.
+  Haiku's malloc gives each thread one of 7 pools, and freeing memory that
+  belongs to another pool takes each pool's lock in turn. Chromium frees
+  across threads all the time, so the raster threads spend most of their time
+  waiting for each other (4 fps, about one core of four in use). With mimalloc
+  preloaded: 15 fps. Build mimalloc 2.x on Haiku with cmake and ninja.
+
+Packaging is step 8 with `O=out/haiku-x64`.
 
 ## Runtime fixes, and why
 
@@ -564,6 +686,3 @@ section to redo the work on another Chromium version.
   detection, file watching, battery and memory dumps. These only log errors.
 - **No Google API keys,** so Chrome's own account sync is off. Signing in to
   Google websites works.
-- The shim's native toolbar (the black bar with back, forward, reload and an
-  address field) still sits above Chrome's tab strip. It's left over from
-  R Chromium's content_shell, which has no UI of its own.

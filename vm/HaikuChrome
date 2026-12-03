@@ -6,13 +6,47 @@ cd "$(dirname "$self")" || exit 1
 # holds the Vulkan loader stand-in and Mesa's Venus driver, which forward Vulkan to
 # the host GPU through virtio-gpu. ANGLE dlopens libvulkan.so.1 (through volk)
 # for WebGL. HAIKUCHROME_SWIFTSHADER=1 falls back to software rendering.
+# Over ssh LIBRARY_PATH is empty; prefixing it then drops the system dirs and
+# runtime_loader can't find libroot.so.
+: "${LIBRARY_PATH:=%A/lib:/boot/home/config/non-packaged/lib:/boot/home/config/lib:/boot/system/non-packaged/lib:/boot/system/lib}"
+# Which GPU: a VM's virtio one (through venus/), a real one with a Vulkan
+# driver of its own (the intel_gpu package; the system's Vulkan loader finds
+# the driver), or none.
+loader=
+for l in /boot/home/config/lib/libvulkan.so.1 /boot/system/lib/libvulkan.so.1; do
+	[ -z "$loader" ] && [ -e "$l" ] && loader=$l
+done
 if [ -n "$HAIKUCHROME_SWIFTSHADER" ]; then
-	LIBRARY_PATH="%A/lib:$LIBRARY_PATH"
-	angle="--use-angle=swiftshader --enable-unsafe-swiftshader"
+	gpu=none
+elif [ -e /dev/misc/virtio_gpu ]; then
+	gpu=venus
+elif [ -e /dev/misc/intel_gpu ] && [ -n "$loader" ]; then
+	gpu=system
+	# WebGL on the GPU, pages put together in software: with GPU compositing
+	# the whole window is read back every frame, which costs more than it
+	# saves here (39 frames a second against 60 on a J4125).
+	# HAIKUCHROME_GPU_COMPOSITING=1 turns it on all the same.
+	[ -n "$HAIKUCHROME_GPU_COMPOSITING" ] || HAIKUCHROME_SOFTWARE_COMPOSITING=1
 else
-	LIBRARY_PATH="%A/venus:%A/lib:$LIBRARY_PATH"
-	angle="--use-angle=vulkan"
+	gpu=none
 fi
+case $gpu in
+	none)
+		: "${HAIKUCHROME_SOFTWARE_COMPOSITING:=1}"
+		LIBRARY_PATH="%A/lib:$LIBRARY_PATH"
+		angle="--use-angle=swiftshader --enable-unsafe-swiftshader"
+		;;
+	venus)
+		LIBRARY_PATH="%A/venus:%A/lib:$LIBRARY_PATH"
+		angle="--use-angle=vulkan"
+		;;
+	system)
+		# vk/ comes before lib/, whose libvulkan.so.1 is SwiftShader
+		mkdir -p vk && ln -sf "$loader" vk/libvulkan.so.1
+		LIBRARY_PATH="%A/vk:%A/lib:$LIBRARY_PATH"
+		angle="--use-angle=vulkan"
+		;;
+esac
 # GPU compositing (Phase 4): viz renders every frame on the GPU through a
 # readback surface. HAIKUCHROME_SOFTWARE_COMPOSITING=1 goes back to
 # compositing in software (WebGL still on the GPU).
@@ -21,10 +55,23 @@ if [ -n "$HAIKUCHROME_SOFTWARE_COMPOSITING" ]; then
 	comp="--disable-gpu-compositing"
 fi
 export LIBRARY_PATH
+# Haiku malloc locks every pool on a cross-thread free, so the raster threads convoy
+# (4 fps vs 15 on a J4125). mimalloc frees across threads without locks. Optional:
+# build mimalloc 2.x on Haiku (cmake + ninja) and put libmimalloc.so.2 in lib/.
+[ -f "$PWD/lib/libmimalloc.so.2" ] && export LD_PRELOAD="$PWD/lib/libmimalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
+# A crash or power cut leaves the profile lock behind, and after a hostname change
+# Chromium aborts on it instead of reclaiming it. Clear it when no Chromium is running.
+ps | grep -q "[H]aikuChrome/Chromium" || rm -f "$HOME/config/settings/HaikuChrome"/Singleton*
 # Deskbar shows a running app with its executable's icon. A deploy from Linux
 # drops BFS attributes, so put the icon back when it's missing.
 if ! catattr BEOS:ICON ./Chromium >/dev/null 2>&1 && [ -f chrome.hvif ]; then
 	addattr -t icon -f chrome.hvif BEOS:ICON ./Chromium
+fi
+# Deskbar lists the running browser under this script (the roster records the
+# file that was launched), and the Deskbar menu item points here too, so the
+# script needs the icon as well.
+if ! catattr BEOS:ICON "$self" >/dev/null 2>&1 && [ -f chrome.hvif ]; then
+	addattr -t icon -f chrome.hvif BEOS:ICON "$self"
 fi
 dark=
 if ./ui_is_dark 2>/dev/null; then
@@ -35,6 +82,9 @@ fi
 ulimit -n 8192 2>/dev/null
 # Crashes are caught by Chromium's own handler, so keep the last run's stderr
 # (a "Received signal" trace ends it) where a Deskbar launch would lose it.
+# On a fresh install the settings directory isn't there yet, and the redirect
+# below would fail before Chromium could create it: nothing would start.
+mkdir -p /boot/home/config/settings/HaikuChrome
 log=/boot/home/config/settings/HaikuChrome/chromium.log
 [ -f "$log" ] && mv -f "$log" "$log.1"
 exec ./Chromium --enable-logging=stderr --ozone-platform=haiku --no-sandbox --single-process \

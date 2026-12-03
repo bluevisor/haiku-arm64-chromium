@@ -1,0 +1,18 @@
+diff --git a/src/threadpool-utils.h b/src/threadpool-utils.h
+index d080c58..f4d4145 100644
+--- a/src/threadpool-utils.h
++++ b/src/threadpool-utils.h
+@@ -26,6 +26,13 @@
+ #include <intrin.h>
+ #endif
+ 
++#if defined(__HAIKU__)
++/* Haiku's <arch/x86_64/signal.h> has its own struct fpu_state (the FXSAVE
++ * area). Pull that header in first, then rename ours. */
++#include <signal.h>
++#define fpu_state pthreadpool_fpu_state
++#endif
++
+ struct fpu_state {
+ #if defined(__GNUC__) && defined(__arm__) && defined(__ARM_FP) && \
+         (__ARM_FP != 0) ||                                        \
