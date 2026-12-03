@@ -9,17 +9,44 @@ cd "$(dirname "$self")" || exit 1
 # Over ssh LIBRARY_PATH is empty; prefixing it then drops the system dirs and
 # runtime_loader can't find libroot.so.
 : "${LIBRARY_PATH:=%A/lib:/boot/home/config/non-packaged/lib:/boot/home/config/lib:/boot/system/non-packaged/lib:/boot/system/lib}"
-# Without virtio-gpu (real hardware, or a VM with plain VGA) there is no host
-# GPU to forward to: render WebGL with SwiftShader and composite in software,
-# which is about 4x faster than compositing through SwiftShader.
-[ -e /dev/misc/virtio_gpu ] || { HAIKUCHROME_SWIFTSHADER=1; : "${HAIKUCHROME_SOFTWARE_COMPOSITING:=1}"; }
+# Which GPU: a VM's virtio one (through venus/), a real one with a Vulkan
+# driver of its own (the intel_gpu package; the system's Vulkan loader finds
+# the driver), or none.
+loader=
+for l in /boot/home/config/lib/libvulkan.so.1 /boot/system/lib/libvulkan.so.1; do
+	[ -z "$loader" ] && [ -e "$l" ] && loader=$l
+done
 if [ -n "$HAIKUCHROME_SWIFTSHADER" ]; then
-	LIBRARY_PATH="%A/lib:$LIBRARY_PATH"
-	angle="--use-angle=swiftshader --enable-unsafe-swiftshader"
+	gpu=none
+elif [ -e /dev/misc/virtio_gpu ]; then
+	gpu=venus
+elif [ -e /dev/misc/intel_gpu ] && [ -n "$loader" ]; then
+	gpu=system
+	# WebGL on the GPU, pages put together in software: with GPU compositing
+	# the whole window is read back every frame, which costs more than it
+	# saves here (39 frames a second against 60 on a J4125).
+	# HAIKUCHROME_GPU_COMPOSITING=1 turns it on all the same.
+	[ -n "$HAIKUCHROME_GPU_COMPOSITING" ] || HAIKUCHROME_SOFTWARE_COMPOSITING=1
 else
-	LIBRARY_PATH="%A/venus:%A/lib:$LIBRARY_PATH"
-	angle="--use-angle=vulkan"
+	gpu=none
 fi
+case $gpu in
+	none)
+		: "${HAIKUCHROME_SOFTWARE_COMPOSITING:=1}"
+		LIBRARY_PATH="%A/lib:$LIBRARY_PATH"
+		angle="--use-angle=swiftshader --enable-unsafe-swiftshader"
+		;;
+	venus)
+		LIBRARY_PATH="%A/venus:%A/lib:$LIBRARY_PATH"
+		angle="--use-angle=vulkan"
+		;;
+	system)
+		# vk/ comes before lib/, whose libvulkan.so.1 is SwiftShader
+		mkdir -p vk && ln -sf "$loader" vk/libvulkan.so.1
+		LIBRARY_PATH="%A/vk:%A/lib:$LIBRARY_PATH"
+		angle="--use-angle=vulkan"
+		;;
+esac
 # GPU compositing (Phase 4): viz renders every frame on the GPU through a
 # readback surface. HAIKUCHROME_SOFTWARE_COMPOSITING=1 goes back to
 # compositing in software (WebGL still on the GPU).
