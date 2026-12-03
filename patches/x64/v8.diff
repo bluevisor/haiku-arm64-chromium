@@ -1,0 +1,15 @@
+diff --git a/src/libsampler/sampler.cc b/src/libsampler/sampler.cc
+index 48b27bf..284d26d 100644
+--- a/src/libsampler/sampler.cc
++++ b/src/libsampler/sampler.cc
+@@ -419,6 +419,10 @@ void SignalHandler::FillRegisterState(void* context, RegisterState* state) {
+   // FP is an alias for x29, LR for x30 -- which Haiku names separately.
+   state->fp = reinterpret_cast<void*>(mcontext.x[29]);
+   state->lr = reinterpret_cast<void*>(mcontext.lr);
++#elif V8_HOST_ARCH_X64
++  state->pc = reinterpret_cast<void*>(mcontext.rip);
++  state->sp = reinterpret_cast<void*>(mcontext.rsp);
++  state->fp = reinterpret_cast<void*>(mcontext.rbp);
+ #else
+ #error Unsupported Haiku architecture for the sampler.
+ #endif
