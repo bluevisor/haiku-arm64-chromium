@@ -437,7 +437,8 @@ revision. packagefs only reads `BlockedEntries` settings at boot.
 ## x86_64
 
 **Status: runs on Haiku x86_64, in a VM and on real hardware (a Celeron J4125
-mini PC), 2026-12-02.** Same source, same steps; this section lists only what
+mini PC), 2026-12-03: built against a hrev60546 sysroot, it starts and
+browses on that nightly with no binary patch.** Same source, same steps; this section lists only what
 differs from arm64. The build host here is an x86_64 Linux container
 (ubuntu:24.04) on an Intel Mac, so nothing runs under Rosetta.
 
@@ -517,7 +518,10 @@ a bare `Killed` (out of memory); a rerun picks them up.
 
 `dcheck_always_on` defaults to true in a non-official build, and it costs
 real time on slow hardware: sequence checkers capture stack traces, Skia
-validates its clips, V8 verifies its heap.
+validates its clips, V8 verifies its heap. On the J4125, a test page of 80
+animated boxes runs at 32 fps with the checks and 56 without (same window,
+software compositing, the two builds run in turn), and the stripped binary
+shrinks from 418 to 318 MB.
 
 ### Running without a GPU
 
